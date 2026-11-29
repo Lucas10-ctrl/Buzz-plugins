@@ -1,0 +1,36 @@
+{
+  "id": "lucas.creative-studio",
+  "name": "Creative Studio",
+  "apiVersion": 1,
+  "description": "Run Creative Studio inside Buzz: landing pages, static ads, scripts, video ads, Canvas designs, and native Buzz agent tools.",
+  "discovery": {
+    "category": "marketing",
+    "tags": [
+      "creative-studio",
+      "landing-pages",
+      "ads",
+      "video",
+      "canvas"
+    ]
+  },
+  "host": {
+    "processes": [
+      {
+        "id": "studio-ui",
+        "program": "sh",
+        "args": [
+          "-c",
+          "unset LD_LIBRARY_PATH; exec node \"${STUDIO_REPO:-$HOME/Documents/GitHub/creative-studio}/bin/studio.mjs\" buzz-ui"
+        ]
+      },
+      {
+        "id": "studio-bridge",
+        "program": "sh",
+        "args": [
+          "-c",
+          "unset LD_LIBRARY_PATH; exec node \"${STUDIO_REPO:-$HOME/Documents/GitHub/creative-studio}/bin/studio.mjs\" bridge"
+        ]
+      }
+    ]
+  }
+}
