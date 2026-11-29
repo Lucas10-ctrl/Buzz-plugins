@@ -10,7 +10,7 @@ const ICON =
   "PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSJjdXJyZW50Q29sb3IiIHN0cm9rZS13aWR0aD0iMS44IiBzdHJva2UtbGluZWNhcD0icm91bmQiIHN0cm9rZS1saW5lam9pbj0icm91bmQiPjxyZWN0IHg9IjMiIHk9IjQiIHdpZHRoPSIxOCIgaGVpZ2h0PSIxNiIgcng9IjMiLz48cGF0aCBkPSJNMyA5LjVoMTgiLz48cGF0aCBkPSJNOSA5LjVWMjAiLz48cGF0aCBkPSJNMTMgMTMuNWg0Ii8+PHBhdGggZD0iTTEzIDE2LjVoMi41Ii8+PC9zdmc+";
 
 function readWakeConfig() {
-  const defaults = { enabled: false, agentKey: "", channelId: "" };
+  const defaults = { enabled: false, agentKey: "" };
   try {
     const raw = localStorage.getItem(WAKE_STORAGE_KEY);
     if (!raw) return defaults;
@@ -19,7 +19,6 @@ function readWakeConfig() {
     return {
       enabled: parsed.enabled === true,
       agentKey: typeof parsed.agentKey === "string" ? parsed.agentKey : "",
-      channelId: typeof parsed.channelId === "string" ? parsed.channelId : "",
     };
   } catch {
     return defaults;
@@ -28,67 +27,99 @@ function readWakeConfig() {
 
 function saveWakeConfig(config) {
   try {
-    localStorage.setItem(WAKE_STORAGE_KEY, JSON.stringify(config));
+    localStorage.setItem(
+      WAKE_STORAGE_KEY,
+      JSON.stringify({
+        enabled: Boolean(config?.enabled),
+        agentKey: typeof config?.agentKey === "string" ? config.agentKey : "",
+      }),
+    );
   } catch {
     // Ignore restricted storage.
   }
 }
 
-function listAgents(agentsService) {
+function listSelectableAgents(relayService, agentsService) {
   try {
-    const snap = agentsService?.snapshot?.() ?? {};
-    const raw =
-      Array.isArray(snap.running) && snap.running.length
-        ? snap.running
-        : Array.isArray(snap.agents)
-          ? snap.agents
-          : [];
-    const seen = new Set();
-    const out = [];
-    for (const item of raw) {
-      if (!item || typeof item !== "object") continue;
-      const id = item.key ?? item.pubkey;
-      if (typeof id !== "string" || !id || seen.has(id)) continue;
-      seen.add(id);
-      const label = item.name ?? item.displayName ?? item.handle ?? id;
-      out.push({ id, label: String(label) });
+    const entries = [];
+    const byPubkey = new Map();
+    const byKey = new Map();
+
+    const selectable =
+      relayService?.snapshot?.()?.session?.agentChoices?.snapshot?.()?.selectable ?? [];
+    if (Array.isArray(selectable)) {
+      for (const item of selectable) {
+        if (!item || typeof item !== "object") continue;
+        const pubkey = typeof item.pubkey === "string" ? item.pubkey.trim() : "";
+        if (!pubkey || item.canMessage === false || item.disabled === true) continue;
+        const local = agentsService?.find?.(pubkey);
+        const key = typeof local?.key === "string" ? local.key.trim() : "";
+        const label = String(item.name ?? item.displayName ?? item.handle ?? local?.name ?? pubkey);
+        const rec = { id: pubkey, pubkey, key, label };
+        entries.push(rec);
+        byPubkey.set(pubkey, rec);
+        if (key) byKey.set(key, rec);
+      }
     }
-    return out;
+
+    const snap = agentsService?.snapshot?.();
+    const localRaw = Array.isArray(snap)
+      ? snap
+      : [
+          ...(Array.isArray(snap?.running) ? snap.running : []),
+          ...(Array.isArray(snap?.agents) ? snap.agents : []),
+        ];
+    for (const item of localRaw) {
+      if (!item || typeof item !== "object") continue;
+      const pubkey = typeof item.pubkey === "string" ? item.pubkey.trim() : "";
+      const key = typeof item.key === "string" ? item.key.trim() : "";
+      if (!pubkey && !key) continue;
+      const rawLabel = item.name ?? item.displayName ?? item.handle;
+
+      if (pubkey && byPubkey.has(pubkey)) {
+        const existing = byPubkey.get(pubkey);
+        if (!existing.key && key) existing.key = key;
+        if ((!existing.label || existing.label === pubkey) && rawLabel) existing.label = String(rawLabel);
+        if (key && !byKey.has(key)) byKey.set(key, existing);
+        continue;
+      }
+      if (key && byKey.has(key)) {
+        const existing = byKey.get(key);
+        if (!existing.pubkey && pubkey) existing.pubkey = pubkey;
+        if ((!existing.label || existing.label === key) && rawLabel) existing.label = String(rawLabel);
+        if (pubkey && !byPubkey.has(pubkey)) byPubkey.set(pubkey, existing);
+        continue;
+      }
+
+      const id = pubkey || key;
+      const rec = { id, pubkey, key, label: String(rawLabel ?? id) };
+      entries.push(rec);
+      if (pubkey) byPubkey.set(pubkey, rec);
+      if (key) byKey.set(key, rec);
+    }
+
+    const labelCounts = new Map();
+    for (const entry of entries) {
+      labelCounts.set(entry.label, (labelCounts.get(entry.label) ?? 0) + 1);
+    }
+    for (const entry of entries) {
+      if ((labelCounts.get(entry.label) ?? 0) > 1) {
+        entry.label = `${entry.label} (${entry.id.slice(0, 8)})`;
+      }
+    }
+    return entries;
   } catch {
     return [];
   }
 }
 
-function listRelayChannels(relayService) {
-  try {
-    const snap = relayService?.snapshot?.() ?? {};
-    const candidates = [
-      snap.channels,
-      snap.session?.channels,
-      snap.session?.channelDetails,
-    ];
-    const seen = new Set();
-    const out = [];
-    for (const src of candidates) {
-      const entries = src instanceof Map
-        ? Array.from(src.entries()).map(([id, value]) => ({ id, value }))
-        : Array.isArray(src)
-          ? src.map((value) => ({ id: value?.id ?? value?.channelId, value }))
-          : src && typeof src === "object"
-            ? Object.entries(src).map(([id, value]) => ({ id, value }))
-            : [];
-      for (const entry of entries) {
-        const id = entry.value?.id ?? entry.value?.channelId ?? entry.id;
-        if (typeof id !== "string" || !id || seen.has(id)) continue;
-        seen.add(id);
-        const name = entry.value?.name ?? entry.value?.title ?? entry.value?.label ?? id;
-        out.push({ id, label: String(name) });
-      }
-    }
-    return out;
-  } catch {
-    return [];
-  }
+function resolveSelectedAgent(agents, agentKey) {
+  if (!agentKey) return null;
+  return (
+    agents.find(
+      (a) => a.id === agentKey || (a.pubkey && a.pubkey === agentKey) || (a.key && a.key === agentKey),
+    ) ?? null
+  );
 }
 
 class StudioBridge {
@@ -591,27 +622,37 @@ export function apply(ctx) {
 
   const resolveAgentLabel = (key) => {
     if (!key) return "Buzz";
-    const found = listAgents(ctx.agents).find((a) => a.id === key);
+    const agents = listSelectableAgents(ctx.relay, ctx.agents);
+    const found = resolveSelectedAgent(agents, key);
     return found?.label || "Buzz";
   };
 
-  const resolveChannelLabel = (channelId) => {
-    if (!channelId) return "";
-    const found = listRelayChannels(ctx.relay).find((c) => c.id === channelId);
-    return found?.label || channelId;
+  const isPresenceActive = () => {
+    const rawKey = wakeConfig.agentKey.trim();
+    if (!wakeConfig.enabled || !rawKey) return false;
+    const agents = listSelectableAgents(ctx.relay, ctx.agents);
+    const resolved = resolveSelectedAgent(agents, rawKey);
+    return Boolean(resolved || /^[0-9a-f]{64}$/i.test(rawKey) || ctx.agents?.find?.(rawKey));
   };
 
-  const buildRoutingSnapshot = () => ({
-    enabled: Boolean(wakeConfig.enabled),
-    agentKey: wakeConfig.agentKey,
-    agentLabel: resolveAgentLabel(wakeConfig.agentKey),
-    channelId: wakeConfig.channelId,
-    channelLabel: resolveChannelLabel(wakeConfig.channelId),
-    statusText: wakeStatus.text,
-    statusAt: wakeStatus.at,
-    agents: listAgents(ctx.agents),
-    channels: listRelayChannels(ctx.relay),
-  });
+  const buildRoutingSnapshot = () => {
+    const agents = listSelectableAgents(ctx.relay, ctx.agents);
+    const matched = resolveSelectedAgent(agents, wakeConfig.agentKey);
+    const relaySnap = ctx.relay?.snapshot?.();
+    const ready = Boolean(
+      relaySnap?.status === "ready" &&
+        relaySnap?.session?.directMessages?.available !== false,
+    );
+    return {
+      enabled: Boolean(wakeConfig.enabled),
+      agentKey: matched?.id ?? wakeConfig.agentKey,
+      agentLabel: matched?.label || resolveAgentLabel(wakeConfig.agentKey),
+      ready,
+      statusText: wakeStatus.text,
+      statusAt: wakeStatus.at,
+      agents: agents.map(({ id, label }) => ({ id, label })),
+    };
+  };
 
   let lastPresenceKey = "";
   const notifyWake = () => {
@@ -634,7 +675,7 @@ export function apply(ctx) {
   };
 
   const bridge = new StudioBridge(ctx.host, () => ({
-    enabled: wakeConfig.enabled,
+    enabled: isPresenceActive(),
     label: resolveAgentLabel(wakeConfig.agentKey),
     harness: "buzz",
   }));
@@ -652,13 +693,14 @@ export function apply(ctx) {
   };
 
   const syncPresence = (force = false) => {
+    const active = isPresenceActive();
     const label = resolveAgentLabel(wakeConfig.agentKey);
-    const key = `${wakeConfig.enabled}:${label}`;
+    const key = `${active}:${label}`;
     if (!force && key === lastPresenceKey) return;
     lastPresenceKey = key;
     if (bridge.getState().status === "ready") {
       void bridge.call("agent_presence", {
-        enabled: Boolean(wakeConfig.enabled),
+        enabled: active,
         label,
         harness: "buzz",
       }).catch(() => {});
@@ -672,7 +714,6 @@ export function apply(ctx) {
     wakeConfig = {
       enabled: patch.enabled !== undefined ? Boolean(patch.enabled) : wakeConfig.enabled,
       agentKey: typeof patch.agentKey === "string" ? patch.agentKey : wakeConfig.agentKey,
-      channelId: typeof patch.channelId === "string" ? patch.channelId : wakeConfig.channelId,
     };
     saveWakeConfig(wakeConfig);
     if (prevEnabled !== wakeConfig.enabled || prevKey !== wakeConfig.agentKey) {
@@ -682,7 +723,7 @@ export function apply(ctx) {
   };
 
   const offWake = bridge.onAgentRequest(async (req) => {
-    if (!wakeConfig.enabled || !wakeConfig.agentKey || !wakeConfig.channelId) return;
+    if (!wakeConfig.enabled || !wakeConfig.agentKey) return;
     if (!req || typeof req.id !== "string" || seenRequests.has(req.id)) return;
     seenRequests.add(req.id);
     if (seenRequests.size > 500) {
@@ -690,7 +731,13 @@ export function apply(ctx) {
       if (oldest) seenRequests.delete(oldest);
     }
 
-    const wakeText = [
+    const agents = listSelectableAgents(ctx.relay, ctx.agents);
+    const resolved = resolveSelectedAgent(agents, wakeConfig.agentKey);
+    const trimmedKey = wakeConfig.agentKey.trim();
+    const pubkey = resolved?.pubkey || (/^[0-9a-f]{64}$/i.test(trimmedKey) ? trimmedKey : "");
+    const agentLabel = resolved?.label || "Buzz agent";
+
+    const dmText = [
       `Creative Studio request (${req.id}) for project "${req.projectId ?? ""}":`,
       "",
       String(req.text ?? "").trim(),
@@ -700,19 +747,50 @@ export function apply(ctx) {
       `When done, call finish_request with input ${JSON.stringify({ request_id: req.id, summary: "<one-line summary>" })}.`,
     ].join("\n");
 
-    try {
-      await ctx.agents.wake(wakeConfig.agentKey, {
-        channel: wakeConfig.channelId,
-        topLevel: true,
-        text: wakeText,
-      });
+    const relaySnap = ctx.relay?.snapshot?.();
+    const session = relaySnap?.session;
+    if (!pubkey) {
       wakeStatus = {
-        text: `Woke ${resolveAgentLabel(wakeConfig.agentKey)} for request ${req.id.slice(0, 8)}`,
+        text: `DM failed: selected agent "${agentLabel}" has no pubkey`,
+        at: new Date().toLocaleTimeString(),
+      };
+      notifyWake();
+      return;
+    }
+    if (
+      !session ||
+      relaySnap?.status === "disconnected" ||
+      session?.directMessages?.available === false ||
+      typeof session?.directMessages?.open !== "function"
+    ) {
+      wakeStatus = {
+        text: "DM failed: Buzz relay direct messages are not ready",
+        at: new Date().toLocaleTimeString(),
+      };
+      notifyWake();
+      return;
+    }
+
+    try {
+      const dmChannel = await session.directMessages.open([pubkey]);
+      if (typeof dmChannel !== "string" || !dmChannel) {
+        throw new Error("Could not open DM channel for target agent");
+      }
+      if (typeof session?.messages?.send === "function") {
+        await Promise.resolve(session.messages.send(dmChannel, dmText, [pubkey]));
+      } else {
+        await ctx.agents.wake(resolved?.key || pubkey, {
+          channel: dmChannel,
+          text: dmText,
+        });
+      }
+      wakeStatus = {
+        text: `Sent to ${agentLabel} in DM (${req.id.slice(0, 8)})`,
         at: new Date().toLocaleTimeString(),
       };
     } catch (err) {
       wakeStatus = {
-        text: `Wake failed: ${String(err?.message ?? err)}`,
+        text: `Send failed: ${String(err?.message ?? err)}`,
         at: new Date().toLocaleTimeString(),
       };
     }
@@ -720,15 +798,37 @@ export function apply(ctx) {
   });
 
   ctx.effect(() => {
-    lastPresenceKey = `${wakeConfig.enabled}:${resolveAgentLabel(wakeConfig.agentKey)}`;
+    lastPresenceKey = `${isPresenceActive()}:${resolveAgentLabel(wakeConfig.agentKey)}`;
+    let activeSession = null;
+    let offAgentChoices = null;
+    const syncRelaySession = () => {
+      const session = ctx.relay?.snapshot?.()?.session ?? null;
+      if (session === activeSession) return;
+      offAgentChoices?.();
+      offAgentChoices = null;
+      activeSession = session;
+      session?.agentChoices?.ensure?.();
+      offAgentChoices =
+        session?.agentChoices?.subscribe?.(() => {
+          syncPresence(false);
+          notifyWake();
+        }) ?? null;
+    };
+
+    syncRelaySession();
     const offAgents = ctx.agents?.subscribe?.(() => {
-      if (wakeConfig.enabled) syncPresence(false);
+      syncPresence(false);
       notifyWake();
     });
-    const offRelay = ctx.relay?.subscribe?.(() => notifyWake());
+    const offRelay = ctx.relay?.subscribe?.(() => {
+      syncRelaySession();
+      syncPresence(false);
+      notifyWake();
+    });
     void bridge.start();
     void uiLoader.load();
     return () => {
+      offAgentChoices?.();
       offAgents?.();
       offRelay?.();
       offWake();
@@ -898,17 +998,34 @@ export function apply(ctx) {
     const [bridgeState, setBridgeState] = useState(() => bridge.getState());
     const [uiState, setUiState] = useState(() => uiLoader.getState());
     const [wakeSnap, setWakeSnap] = useState(() => ({ config: wakeConfig, status: wakeStatus }));
-    const [agentOptions, setAgentOptions] = useState(() => listAgents(ctx.agents));
-    const [channelOptions, setChannelOptions] = useState(() => listRelayChannels(ctx.relay));
+    const [agentOptions, setAgentOptions] = useState(() => listSelectableAgents(ctx.relay, ctx.agents));
 
     useEffect(() => {
+      const refreshAgents = () => setAgentOptions(listSelectableAgents(ctx.relay, ctx.agents));
+      let activeSession = ctx.relay?.snapshot?.()?.session ?? null;
+      let offChoices = activeSession?.agentChoices?.subscribe?.(refreshAgents) ?? null;
+      activeSession?.agentChoices?.ensure?.();
+
       const offBridge = bridge.subscribe(setBridgeState);
       const offUi = uiLoader.subscribe(setUiState);
-      const wakeListener = (next) => setWakeSnap(next);
+      const wakeListener = (next) => {
+        setWakeSnap(next);
+        refreshAgents();
+      };
       wakeListeners.add(wakeListener);
-      const offAgents = ctx.agents?.subscribe?.(() => setAgentOptions(listAgents(ctx.agents)));
-      const offRelay = ctx.relay?.subscribe?.(() => setChannelOptions(listRelayChannels(ctx.relay)));
+      const offAgents = ctx.agents?.subscribe?.(refreshAgents);
+      const offRelay = ctx.relay?.subscribe?.(() => {
+        const nextSession = ctx.relay?.snapshot?.()?.session ?? null;
+        if (nextSession !== activeSession) {
+          offChoices?.();
+          activeSession = nextSession;
+          nextSession?.agentChoices?.ensure?.();
+          offChoices = nextSession?.agentChoices?.subscribe?.(refreshAgents) ?? null;
+        }
+        refreshAgents();
+      });
       return () => {
+        offChoices?.();
         offBridge();
         offUi();
         wakeListeners.delete(wakeListener);
@@ -918,6 +1035,7 @@ export function apply(ctx) {
     }, []);
 
     const { config, status } = wakeSnap;
+    const matchedAgent = resolveSelectedAgent(agentOptions, config.agentKey);
     const selectStyle = {
       width: "100%",
       padding: "6px 8px",
@@ -956,12 +1074,12 @@ export function apply(ctx) {
         h(
           "p",
           { style: { margin: 0, fontSize: "13px", color: "var(--text-secondary, inherit)" } },
-          "When enabled, requests inside Creative Studio (Send, Rewrite, Plan the video) automatically wake your chosen Buzz agent (Hermes, Antigravity, Claude, Codex, or Goose) in a channel. You can also configure this inside Creative Studio's header pill.",
+          "When enabled, requests inside Creative Studio (Make video, Rewrite, Plan the video) are sent straight to your chosen Buzz agent in a direct message (works with Hermes, Antigravity, Claude, Codex, and Goose agents). You can also configure this inside Creative Studio's header pill.",
         ),
         ui?.Switch
           ? h(ui.Switch, {
               checked: config.enabled,
-              label: "Wake Buzz agent on Studio requests",
+              label: "Send Studio requests to Buzz agent (DM)",
               onCheckedChange: (checked) => updateWakeConfig({ enabled: Boolean(checked) }),
             })
           : h(
@@ -972,7 +1090,7 @@ export function apply(ctx) {
                 checked: config.enabled,
                 onChange: (e) => updateWakeConfig({ enabled: e.target.checked }),
               }),
-              "Wake Buzz agent on Studio requests",
+              "Send Studio requests to Buzz agent (DM)",
             ),
         h(
           "div",
@@ -982,65 +1100,33 @@ export function apply(ctx) {
             ? h(
                 "select",
                 {
-                  value: agentOptions.some((a) => a.id === config.agentKey) ? config.agentKey : "",
+                  value: matchedAgent ? matchedAgent.id : "",
                   onChange: (e) => {
-                    if (e.target.value) updateWakeConfig({ agentKey: e.target.value });
+                    const val = e.target.value;
+                    if (val) updateWakeConfig({ agentKey: val, enabled: true });
+                    else updateWakeConfig({ agentKey: "", enabled: false });
                   },
                   style: selectStyle,
                 },
-                h("option", { value: "" }, "Select a local agent…"),
+                h("option", { value: "" }, "Select a Buzz agent…"),
                 ...agentOptions.map((agent) =>
-                  h("option", { key: agent.id, value: agent.id }, `${agent.label} (${agent.id.slice(0, 10)})`),
+                  h("option", { key: agent.id, value: agent.id }, agent.label),
                 ),
               )
             : null,
           ui?.Input
             ? h(ui.Input, {
                 value: config.agentKey,
-                placeholder: "Agent key or pubkey",
-                "aria-label": "Target Buzz agent key",
+                placeholder: "Agent pubkey or key",
+                "aria-label": "Target Buzz agent key or pubkey",
                 onValueChange: (value) => updateWakeConfig({ agentKey: value }),
               })
             : h("input", {
                 type: "text",
                 value: config.agentKey,
-                placeholder: "Agent key or pubkey",
+                placeholder: "Agent pubkey or key",
+                "aria-label": "Target Buzz agent key or pubkey",
                 onChange: (e) => updateWakeConfig({ agentKey: e.target.value }),
-                style: selectStyle,
-              }),
-        ),
-        h(
-          "div",
-          { style: { display: "grid", gap: "6px" } },
-          h("label", { style: { fontSize: "13px", fontWeight: 500 } }, "Target channel ID"),
-          channelOptions.length
-            ? h(
-                "select",
-                {
-                  value: channelOptions.some((c) => c.id === config.channelId) ? config.channelId : "",
-                  onChange: (e) => {
-                    if (e.target.value) updateWakeConfig({ channelId: e.target.value });
-                  },
-                  style: selectStyle,
-                },
-                h("option", { value: "" }, "Select a channel…"),
-                ...channelOptions.map((ch) =>
-                  h("option", { key: ch.id, value: ch.id }, `${ch.label} (${ch.id.slice(0, 10)})`),
-                ),
-              )
-            : null,
-          ui?.Input
-            ? h(ui.Input, {
-                value: config.channelId,
-                placeholder: "Channel ID (e.g. Solo channel or 64-hex channel ID)",
-                "aria-label": "Target channel ID",
-                onValueChange: (value) => updateWakeConfig({ channelId: value }),
-              })
-            : h("input", {
-                type: "text",
-                value: config.channelId,
-                placeholder: "Channel ID (e.g. Solo channel or 64-hex channel ID)",
-                onChange: (e) => updateWakeConfig({ channelId: e.target.value }),
                 style: selectStyle,
               }),
         ),

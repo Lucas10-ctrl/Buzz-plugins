@@ -23,7 +23,7 @@ Run [Creative Studio](https://github.com/Lucas10-ctrl/creative-studio) directly 
 - All local Buzz agents receive two compact tools:
   - `creative_studio_tools` — search Creative Studio's MCP tools and workflows, or inspect one tool's full schema.
   - `creative_studio_call` — run any Creative Studio tool (pages, products, static ads, scripts, videos, Canvas, Meta, research) as an agent while preserving owner-only approval boundaries for Keys and Paid Jobs.
-- Open **Settings → Creative Studio** in Buzz (or click the agent pill inside Creative Studio's top nav) to enable **Wake Buzz agent on Studio requests** and select the target Buzz agent (Hermes, Antigravity, Claude, Codex, or Goose) + channel ID.
+- Open **Settings → Creative Studio** in Buzz (or click the agent pill inside Creative Studio's top nav) to select your target Buzz agent (Hermes, Antigravity, Claude, Codex, or Goose). Requests from Studio buttons are sent automatically to that agent in a direct message — no channel ID needed.
 
 ## Rebuild after editing Studio's frontend
 
