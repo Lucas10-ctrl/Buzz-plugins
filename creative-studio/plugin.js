@@ -2,6 +2,8 @@ export const inject = ["react", "pages", "host", "agents", "settingsCards", "rel
 
 const PLUGIN_ID = "lucas.creative-studio";
 const WAKE_STORAGE_KEY = "lucas.creative-studio:wake-v1";
+const HEX64 = /^[0-9a-f]{64}$/i;
+const DM_OPEN_TIMEOUT_MS = 15_000;
 const MAX_UI_BASE64 = 48_000_000;
 const MAX_UI_BYTES = 96_000_000;
 
@@ -120,6 +122,29 @@ function resolveSelectedAgent(agents, agentKey) {
       (a) => a.id === agentKey || (a.pubkey && a.pubkey === agentKey) || (a.key && a.key === agentKey),
     ) ?? null
   );
+}
+
+function getRelayDiagnostics(relayService, agentsService) {
+  const relaySnap = relayService?.snapshot?.();
+  const session = relaySnap?.session ?? null;
+  const status = String(relaySnap?.status ?? "unknown");
+  const hasDmOpen = typeof session?.directMessages?.open === "function";
+  const dmAvailable = Boolean(hasDmOpen && session?.directMessages?.available !== false);
+  const hasMsgSend = typeof session?.messages?.send === "function";
+  const hasWake = typeof agentsService?.wake === "function";
+  const ready = Boolean(status === "ready" && dmAvailable && (hasMsgSend || hasWake));
+  const summary = `relay=${status} dmOpen=${hasDmOpen} dmAvail=${session?.directMessages?.available !== false} msgSend=${hasMsgSend} wake=${hasWake}`;
+  return {
+    relaySnap,
+    session,
+    status,
+    hasDmOpen,
+    dmAvailable,
+    hasMsgSend,
+    hasWake,
+    ready,
+    summary,
+  };
 }
 
 class StudioBridge {
@@ -615,10 +640,24 @@ export function apply(ctx) {
   const { Component, useEffect, useState } = React;
 
   let wakeConfig = readWakeConfig();
-  let wakeStatus = { text: "", at: "" };
+  let wakeStatus = { ok: null, text: "", at: "" };
   const wakeListeners = new Set();
   const routingListeners = new Set();
   const seenRequests = new Set();
+
+  const resolveTargetAgent = () => {
+    const trimmedKey = wakeConfig.agentKey.trim();
+    const agents = listSelectableAgents(ctx.relay, ctx.agents);
+    const resolved = resolveSelectedAgent(agents, trimmedKey);
+    const pubkey =
+      typeof resolved?.pubkey === "string" && HEX64.test(resolved.pubkey.trim())
+        ? resolved.pubkey.trim()
+        : HEX64.test(trimmedKey)
+          ? trimmedKey
+          : "";
+    const agentLabel = resolved?.label || "Buzz agent";
+    return { trimmedKey, agents, resolved, pubkey, agentLabel };
+  };
 
   const resolveAgentLabel = (key) => {
     if (!key) return "Buzz";
@@ -628,28 +667,25 @@ export function apply(ctx) {
   };
 
   const isPresenceActive = () => {
-    const rawKey = wakeConfig.agentKey.trim();
-    if (!wakeConfig.enabled || !rawKey) return false;
-    const agents = listSelectableAgents(ctx.relay, ctx.agents);
-    const resolved = resolveSelectedAgent(agents, rawKey);
-    return Boolean(resolved || /^[0-9a-f]{64}$/i.test(rawKey) || ctx.agents?.find?.(rawKey));
+    if (!wakeConfig.enabled) return false;
+    const { pubkey } = resolveTargetAgent();
+    if (!pubkey) return false;
+    return getRelayDiagnostics(ctx.relay, ctx.agents).ready;
   };
 
   const buildRoutingSnapshot = () => {
     const agents = listSelectableAgents(ctx.relay, ctx.agents);
     const matched = resolveSelectedAgent(agents, wakeConfig.agentKey);
-    const relaySnap = ctx.relay?.snapshot?.();
-    const ready = Boolean(
-      relaySnap?.status === "ready" &&
-        relaySnap?.session?.directMessages?.available !== false,
-    );
+    const diag = getRelayDiagnostics(ctx.relay, ctx.agents);
     return {
       enabled: Boolean(wakeConfig.enabled),
       agentKey: matched?.id ?? wakeConfig.agentKey,
       agentLabel: matched?.label || resolveAgentLabel(wakeConfig.agentKey),
-      ready,
+      ready: diag.ready,
+      statusOk: wakeStatus.ok,
       statusText: wakeStatus.text,
       statusAt: wakeStatus.at,
+      diagnostics: diag.summary,
       agents: agents.map(({ id, label }) => ({ id, label })),
     };
   };
@@ -674,6 +710,105 @@ export function apply(ctx) {
     }
   };
 
+  const emitNotice = (message) => {
+    if (typeof window === "undefined" || typeof CustomEvent !== "function") return;
+    try {
+      window.dispatchEvent(new CustomEvent("studio:notice", { detail: message }));
+    } catch {
+      // Ignore notice dispatch errors.
+    }
+  };
+
+  const setWakeStatus = (ok, text, announceFailure = false) => {
+    wakeStatus = { ok, text, at: new Date().toLocaleTimeString() };
+    if (!ok) {
+      console.warn(`[${PLUGIN_ID}] ${text}`);
+      if (announceFailure) emitNotice(text);
+    }
+    notifyWake();
+  };
+
+  const deliverToSelectedAgent = async (text, tag = "request", options = {}) => {
+    const { announceFailure = true } = options;
+    const { trimmedKey, resolved, pubkey, agentLabel } = resolveTargetAgent();
+    if (!wakeConfig.enabled || !trimmedKey) {
+      const msg = "DM failed: Send-to-Agent routing is not enabled";
+      setWakeStatus(false, msg, announceFailure);
+      return { ok: false, message: msg };
+    }
+    if (!pubkey) {
+      const msg = `DM failed: selected agent "${agentLabel}" has no 64-hex pubkey`;
+      setWakeStatus(false, msg, announceFailure);
+      return { ok: false, message: msg };
+    }
+
+    const diag = getRelayDiagnostics(ctx.relay, ctx.agents);
+    if (!diag.ready || !diag.session) {
+      const msg = `DM failed: Buzz relay direct messages not ready (${diag.summary})`;
+      setWakeStatus(false, msg, announceFailure);
+      return { ok: false, message: msg };
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(
+      () => controller.abort(new Error("Timed out opening DM channel")),
+      DM_OPEN_TIMEOUT_MS,
+    );
+    let dmChannel;
+    try {
+      dmChannel = await diag.session.directMessages.open([pubkey], controller.signal);
+    } catch (err) {
+      const msg = `DM open failed for ${agentLabel}: ${String(err?.message ?? err)} (${diag.summary})`;
+      setWakeStatus(false, msg, announceFailure);
+      return { ok: false, message: msg };
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (typeof dmChannel !== "string" || !dmChannel.trim()) {
+      const msg = `DM open returned invalid channel for ${agentLabel} (${diag.summary})`;
+      setWakeStatus(false, msg, announceFailure);
+      return { ok: false, message: msg };
+    }
+
+    const sendErrors = [];
+    if (diag.hasMsgSend) {
+      try {
+        const res = await Promise.resolve(diag.session.messages.send(dmChannel, text, [pubkey]));
+        if (res && typeof res === "object" && res.ok === false) {
+          throw new Error(String(res.error || "messages.send returned ok:false"));
+        }
+        const okMsg = `Sent ${tag} to ${agentLabel} in DM (${dmChannel.slice(0, 8)})`;
+        setWakeStatus(true, okMsg, false);
+        return { ok: true, message: okMsg };
+      } catch (err) {
+        const reason = String(err?.message ?? err);
+        sendErrors.push(`messages.send: ${reason}`);
+        console.warn(`[${PLUGIN_ID}] messages.send failed for ${agentLabel}: ${reason}`);
+      }
+    }
+
+    if (diag.hasWake) {
+      try {
+        await ctx.agents.wake(resolved?.key || pubkey, {
+          channel: dmChannel,
+          text,
+        });
+        const okMsg = `Woke ${agentLabel} in DM (${dmChannel.slice(0, 8)})`;
+        setWakeStatus(true, okMsg, false);
+        return { ok: true, message: okMsg };
+      } catch (err) {
+        const reason = String(err?.message ?? err);
+        sendErrors.push(`agents.wake: ${reason}`);
+        console.warn(`[${PLUGIN_ID}] agents.wake failed for ${agentLabel}: ${reason}`);
+      }
+    }
+
+    const msg = `Send failed for ${agentLabel}: ${sendErrors.join("; ") || "no DM send/wake API available"} (${diag.summary})`;
+    setWakeStatus(false, msg, announceFailure);
+    return { ok: false, message: msg };
+  };
+
   const bridge = new StudioBridge(ctx.host, () => ({
     enabled: isPresenceActive(),
     label: resolveAgentLabel(wakeConfig.agentKey),
@@ -690,6 +825,12 @@ export function apply(ctx) {
       };
     },
     update: (patch) => updateWakeConfig(patch),
+    testDelivery: () =>
+      deliverToSelectedAgent(
+        "Creative Studio connection test — reply OK if you received this.",
+        "test ping",
+        { announceFailure: false },
+      ),
   };
 
   const syncPresence = (force = false) => {
@@ -703,7 +844,9 @@ export function apply(ctx) {
         enabled: active,
         label,
         harness: "buzz",
-      }).catch(() => {});
+      }).catch((err) => {
+        if (!bridge.disposed) console.warn(`[${PLUGIN_ID}] agent_presence update failed`, err);
+      });
     }
   };
 
@@ -731,12 +874,6 @@ export function apply(ctx) {
       if (oldest) seenRequests.delete(oldest);
     }
 
-    const agents = listSelectableAgents(ctx.relay, ctx.agents);
-    const resolved = resolveSelectedAgent(agents, wakeConfig.agentKey);
-    const trimmedKey = wakeConfig.agentKey.trim();
-    const pubkey = resolved?.pubkey || (/^[0-9a-f]{64}$/i.test(trimmedKey) ? trimmedKey : "");
-    const agentLabel = resolved?.label || "Buzz agent";
-
     const dmText = [
       `Creative Studio request (${req.id}) for project "${req.projectId ?? ""}":`,
       "",
@@ -747,54 +884,7 @@ export function apply(ctx) {
       `When done, call finish_request with input ${JSON.stringify({ request_id: req.id, summary: "<one-line summary>" })}.`,
     ].join("\n");
 
-    const relaySnap = ctx.relay?.snapshot?.();
-    const session = relaySnap?.session;
-    if (!pubkey) {
-      wakeStatus = {
-        text: `DM failed: selected agent "${agentLabel}" has no pubkey`,
-        at: new Date().toLocaleTimeString(),
-      };
-      notifyWake();
-      return;
-    }
-    if (
-      !session ||
-      relaySnap?.status === "disconnected" ||
-      session?.directMessages?.available === false ||
-      typeof session?.directMessages?.open !== "function"
-    ) {
-      wakeStatus = {
-        text: "DM failed: Buzz relay direct messages are not ready",
-        at: new Date().toLocaleTimeString(),
-      };
-      notifyWake();
-      return;
-    }
-
-    try {
-      const dmChannel = await session.directMessages.open([pubkey]);
-      if (typeof dmChannel !== "string" || !dmChannel) {
-        throw new Error("Could not open DM channel for target agent");
-      }
-      if (typeof session?.messages?.send === "function") {
-        await Promise.resolve(session.messages.send(dmChannel, dmText, [pubkey]));
-      } else {
-        await ctx.agents.wake(resolved?.key || pubkey, {
-          channel: dmChannel,
-          text: dmText,
-        });
-      }
-      wakeStatus = {
-        text: `Sent to ${agentLabel} in DM (${req.id.slice(0, 8)})`,
-        at: new Date().toLocaleTimeString(),
-      };
-    } catch (err) {
-      wakeStatus = {
-        text: `Send failed: ${String(err?.message ?? err)}`,
-        at: new Date().toLocaleTimeString(),
-      };
-    }
-    notifyWake();
+    await deliverToSelectedAgent(dmText, `request ${req.id.slice(0, 8)}`, { announceFailure: true });
   });
 
   ctx.effect(() => {
@@ -999,6 +1089,7 @@ export function apply(ctx) {
     const [uiState, setUiState] = useState(() => uiLoader.getState());
     const [wakeSnap, setWakeSnap] = useState(() => ({ config: wakeConfig, status: wakeStatus }));
     const [agentOptions, setAgentOptions] = useState(() => listSelectableAgents(ctx.relay, ctx.agents));
+    const [testingDm, setTestingDm] = useState(false);
 
     useEffect(() => {
       const refreshAgents = () => setAgentOptions(listSelectableAgents(ctx.relay, ctx.agents));
@@ -1036,6 +1127,7 @@ export function apply(ctx) {
 
     const { config, status } = wakeSnap;
     const matchedAgent = resolveSelectedAgent(agentOptions, config.agentKey);
+    const diag = getRelayDiagnostics(ctx.relay, ctx.agents);
     const selectStyle = {
       width: "100%",
       padding: "6px 8px",
@@ -1130,8 +1222,41 @@ export function apply(ctx) {
                 style: selectStyle,
               }),
         ),
+        config.enabled && config.agentKey.trim()
+          ? h(
+              "div",
+              { style: { display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "center" } },
+              h(HostButton, {
+                label: testingDm ? "Sending test DM…" : "Send test DM",
+                disabled: testingDm,
+                onClick: () => {
+                  setTestingDm(true);
+                  void bridge.hostAdapter.agentRouting
+                    ?.testDelivery?.()
+                    .finally(() => setTestingDm(false));
+                },
+              }),
+            )
+          : null,
         status.text
-          ? h("div", { style: { fontSize: "12px", color: "var(--text-secondary, inherit)" } }, `${status.at ? `${status.at} — ` : ""}${status.text}`)
+          ? h(
+              "div",
+              {
+                role: status.ok === false ? "alert" : undefined,
+                style: {
+                  fontSize: "12px",
+                  color: status.ok === false ? "var(--text-danger, #e5484d)" : "var(--text-secondary, inherit)",
+                },
+              },
+              `${status.at ? `${status.at} — ` : ""}${status.text}`,
+            )
+          : null,
+        !diag.ready || status.ok === false
+          ? h(
+              "div",
+              { style: { fontSize: "11px", fontFamily: "monospace", color: "var(--text-secondary, inherit)", wordBreak: "break-word" } },
+              diag.summary,
+            )
           : null,
       ),
     );
