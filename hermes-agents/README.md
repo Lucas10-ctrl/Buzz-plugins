@@ -29,11 +29,12 @@ continuing Hermes session.
 - Hermes's permission prompts are approved once per request automatically.
 - Pictures and files in your message are downloaded through Buzz (they need your sign-in).
   Hermes sees pictures directly and gets each file's local path.
-- Hermes posts its final answer; it doesn't use Buzz's own tools (reactions, canvases) yet.
+- Buzz plugin tools (`ctx.agents.tools()`, including Docs, Canvas, Creative Studio, and other plugins) are bridged over `host.serveMcp`, and plugins can wake Hermes agents directly with `ctx.agents.wake(...)`.
 
 ## Changing the plugin
 
-Edit `src/main.js`, `acp.js` or `nostr.js`, then run `node build.mjs` to rebuild `plugin.js`.
+Edit `src/main.js`, `acp.js`, `nostr.js` or `mcp.js`, then run `node build.mjs` to rebuild `plugin.js`.
 `node test/smoke.mjs copywriter` checks Hermes answers over ACP;
 `node test/plugin.mjs copywriter` runs real turns through the built plugin;
+`node test/mcp-wake.mjs` checks Buzz MCP tool bridging and plugin wake handling;
 `node test/image.mjs <picture.png> copywriter` checks Hermes sees an attached picture.
