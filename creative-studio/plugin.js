@@ -92,9 +92,9 @@ function listRelayChannels(relayService) {
 }
 
 class StudioBridge {
-  constructor(host, getWakeEnabled) {
+  constructor(host, getPresenceOptions) {
     this.host = host;
-    this.getWakeEnabled = getWakeEnabled;
+    this.getPresenceOptions = getPresenceOptions;
     this.proc = null;
     this.disposed = false;
     this.buffer = "";
@@ -346,8 +346,13 @@ class StudioBridge {
           root: String(msg.root ?? ""),
           error: "",
         });
-        if (this.getWakeEnabled()) {
-          void this.call("agent_presence", { enabled: true }).catch(() => {});
+        const presence = this.getPresenceOptions?.();
+        if (presence?.enabled) {
+          void this.call("agent_presence", {
+            enabled: true,
+            label: presence.label || "Buzz",
+            harness: presence.harness || "buzz",
+          }).catch(() => {});
         }
       } else if (msg.event === "sse_status") {
         this.notifySseStatus(Boolean(msg.live));
@@ -581,8 +586,34 @@ export function apply(ctx) {
   let wakeConfig = readWakeConfig();
   let wakeStatus = { text: "", at: "" };
   const wakeListeners = new Set();
+  const routingListeners = new Set();
   const seenRequests = new Set();
 
+  const resolveAgentLabel = (key) => {
+    if (!key) return "Buzz";
+    const found = listAgents(ctx.agents).find((a) => a.id === key);
+    return found?.label || "Buzz";
+  };
+
+  const resolveChannelLabel = (channelId) => {
+    if (!channelId) return "";
+    const found = listRelayChannels(ctx.relay).find((c) => c.id === channelId);
+    return found?.label || channelId;
+  };
+
+  const buildRoutingSnapshot = () => ({
+    enabled: Boolean(wakeConfig.enabled),
+    agentKey: wakeConfig.agentKey,
+    agentLabel: resolveAgentLabel(wakeConfig.agentKey),
+    channelId: wakeConfig.channelId,
+    channelLabel: resolveChannelLabel(wakeConfig.channelId),
+    statusText: wakeStatus.text,
+    statusAt: wakeStatus.at,
+    agents: listAgents(ctx.agents),
+    channels: listRelayChannels(ctx.relay),
+  });
+
+  let lastPresenceKey = "";
   const notifyWake = () => {
     const snap = { config: wakeConfig, status: wakeStatus };
     for (const listener of wakeListeners) {
@@ -592,17 +623,60 @@ export function apply(ctx) {
         // Ignore subscriber error.
       }
     }
+    const routingSnap = buildRoutingSnapshot();
+    for (const listener of routingListeners) {
+      try {
+        listener(routingSnap);
+      } catch {
+        // Ignore subscriber error.
+      }
+    }
   };
 
-  const bridge = new StudioBridge(ctx.host, () => wakeConfig.enabled);
+  const bridge = new StudioBridge(ctx.host, () => ({
+    enabled: wakeConfig.enabled,
+    label: resolveAgentLabel(wakeConfig.agentKey),
+    harness: "buzz",
+  }));
   const uiLoader = new UiLoader(ctx.host, React);
 
+  bridge.hostAdapter.agentRouting = {
+    getState: buildRoutingSnapshot,
+    subscribe: (listener) => {
+      routingListeners.add(listener);
+      return () => {
+        routingListeners.delete(listener);
+      };
+    },
+    update: (patch) => updateWakeConfig(patch),
+  };
+
+  const syncPresence = (force = false) => {
+    const label = resolveAgentLabel(wakeConfig.agentKey);
+    const key = `${wakeConfig.enabled}:${label}`;
+    if (!force && key === lastPresenceKey) return;
+    lastPresenceKey = key;
+    if (bridge.getState().status === "ready") {
+      void bridge.call("agent_presence", {
+        enabled: Boolean(wakeConfig.enabled),
+        label,
+        harness: "buzz",
+      }).catch(() => {});
+    }
+  };
+
   const updateWakeConfig = (patch) => {
+    if (!patch || typeof patch !== "object") return;
     const prevEnabled = wakeConfig.enabled;
-    wakeConfig = { ...wakeConfig, ...patch };
+    const prevKey = wakeConfig.agentKey;
+    wakeConfig = {
+      enabled: patch.enabled !== undefined ? Boolean(patch.enabled) : wakeConfig.enabled,
+      agentKey: typeof patch.agentKey === "string" ? patch.agentKey : wakeConfig.agentKey,
+      channelId: typeof patch.channelId === "string" ? patch.channelId : wakeConfig.channelId,
+    };
     saveWakeConfig(wakeConfig);
-    if (prevEnabled !== wakeConfig.enabled && bridge.getState().status === "ready") {
-      void bridge.call("agent_presence", { enabled: wakeConfig.enabled }).catch(() => {});
+    if (prevEnabled !== wakeConfig.enabled || prevKey !== wakeConfig.agentKey) {
+      syncPresence(true);
     }
     notifyWake();
   };
@@ -621,9 +695,9 @@ export function apply(ctx) {
       "",
       String(req.text ?? "").trim(),
       "",
-      `Use creative_studio_call with tool "claim_request" and input ${JSON.stringify({ request_id: req.id })} first.`,
-      "Discover tools/workflows with creative_studio_tools and execute with creative_studio_call.",
-      `When done, call creative_studio_call with tool "finish_request" and input ${JSON.stringify({ request_id: req.id, summary: "<one-line summary>" })}.`,
+      `Call claim_request first (via creative_studio_call with tool "claim_request" and input ${JSON.stringify({ request_id: req.id })}, or directly if creative-studio MCP is loaded).`,
+      "Discover tools and workflows with creative_studio_tools and execute with creative_studio_call (or direct creative-studio MCP tools).",
+      `When done, call finish_request with input ${JSON.stringify({ request_id: req.id, summary: "<one-line summary>" })}.`,
     ].join("\n");
 
     try {
@@ -633,7 +707,7 @@ export function apply(ctx) {
         text: wakeText,
       });
       wakeStatus = {
-        text: `Woke agent for request ${req.id.slice(0, 8)}`,
+        text: `Woke ${resolveAgentLabel(wakeConfig.agentKey)} for request ${req.id.slice(0, 8)}`,
         at: new Date().toLocaleTimeString(),
       };
     } catch (err) {
@@ -646,9 +720,17 @@ export function apply(ctx) {
   });
 
   ctx.effect(() => {
+    lastPresenceKey = `${wakeConfig.enabled}:${resolveAgentLabel(wakeConfig.agentKey)}`;
+    const offAgents = ctx.agents?.subscribe?.(() => {
+      if (wakeConfig.enabled) syncPresence(false);
+      notifyWake();
+    });
+    const offRelay = ctx.relay?.subscribe?.(() => notifyWake());
     void bridge.start();
     void uiLoader.load();
     return () => {
+      offAgents?.();
+      offRelay?.();
       offWake();
       bridge.stop();
       uiLoader.dispose();
@@ -874,7 +956,7 @@ export function apply(ctx) {
         h(
           "p",
           { style: { margin: 0, fontSize: "13px", color: "var(--text-secondary, inherit)" } },
-          "When enabled, buttons inside Creative Studio (Send to Claude, Rewrite, Plan the video) automatically wake your chosen Buzz agent in a channel.",
+          "When enabled, requests inside Creative Studio (Send, Rewrite, Plan the video) automatically wake your chosen Buzz agent (Hermes, Antigravity, Claude, Codex, or Goose) in a channel. You can also configure this inside Creative Studio's header pill.",
         ),
         ui?.Switch
           ? h(ui.Switch, {
@@ -1049,6 +1131,6 @@ export function apply(ctx) {
   ctx.agents.addInstructions({
     id: "creative-studio",
     text:
-      "Creative Studio is available via creative_studio_tools (discover tools/workflows) and creative_studio_call (run them). Always match one project per brand, read a page before editing with its revision, and if woken by a Creative Studio request call claim_request first and finish_request with a one-line summary when done.",
+      "Creative Studio is available via creative_studio_tools (discover tools/workflows) and creative_studio_call (run them), or direct creative-studio MCP tools when configured. Always match one project per brand, read a page before editing with its revision, and if woken by a Creative Studio request call claim_request first and finish_request with a one-line summary when done.",
   });
 }

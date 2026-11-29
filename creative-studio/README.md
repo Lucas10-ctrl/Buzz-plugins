@@ -1,6 +1,6 @@
 # Creative Studio for Buzz
 
-Run [Creative Studio](https://github.com/Lucas10-ctrl/creative-studio) directly inside a native Buzz dock tab without leaving Buzz, with native Buzz agent tools and optional automatic wake routing when you click **Send to Claude** / **Rewrite** / **Plan the video** inside Studio.
+Run [Creative Studio](https://github.com/Lucas10-ctrl/creative-studio) directly inside a native Buzz dock tab without leaving Buzz, with native Buzz agent tools and optional automatic wake routing for Hermes, Antigravity, Claude, Codex, or Goose Buzz agents.
 
 ## Prerequisites
 
@@ -23,7 +23,7 @@ Run [Creative Studio](https://github.com/Lucas10-ctrl/creative-studio) directly 
 - All local Buzz agents receive two compact tools:
   - `creative_studio_tools` — search Creative Studio's MCP tools and workflows, or inspect one tool's full schema.
   - `creative_studio_call` — run any Creative Studio tool (pages, products, static ads, scripts, videos, Canvas, Meta, research) as an agent while preserving owner-only approval boundaries for Keys and Paid Jobs.
-- Open **Settings → Creative Studio** in Buzz to enable **Wake Buzz agent on Studio requests** and select the target Buzz agent + channel ID.
+- Open **Settings → Creative Studio** in Buzz (or click the agent pill inside Creative Studio's top nav) to enable **Wake Buzz agent on Studio requests** and select the target Buzz agent (Hermes, Antigravity, Claude, Codex, or Goose) + channel ID.
 
 ## Rebuild after editing Studio's frontend
 
