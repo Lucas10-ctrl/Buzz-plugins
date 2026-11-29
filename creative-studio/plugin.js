@@ -790,10 +790,13 @@ export function apply(ctx) {
         style: {
           width: "100%",
           height: "100%",
+          maxHeight: "100%",
           minHeight: 0,
+          minWidth: 0,
           display: "flex",
           flexDirection: "column",
-          flex: "1 1 auto",
+          flex: "1 1 0",
+          overflow: "hidden",
         },
       },
       h(
